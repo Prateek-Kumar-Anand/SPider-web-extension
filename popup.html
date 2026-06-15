@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>SPider</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="header">
+    <img src="icons/icon48.png" alt="SPider" class="logo" />
+    <div>
+      <h1>SPider</h1>
+      <p class="subtitle">Screenshot capture & log</p>
+    </div>
+  </header>
+
+  <!-- Folder browser view -->
+  <div id="folderView" class="folder-view hidden">
+    <div class="folder-header">
+      <button id="folderBack" class="link-btn">← Back</button>
+      <span class="folder-title">📁 saveshots</span>
+      <span id="folderCount" class="folder-count"></span>
+    </div>
+    <ul id="folderList" class="folder-list">
+      <li class="empty">Folder is empty.</li>
+    </ul>
+  </div>
+
+  <!-- Main view -->
+  <div id="mainView">
+  <div class="action-row">
+    <button id="captureBtn" class="capture-btn">📸 Capture</button>
+    <button id="folderBtn" class="folder-btn" title="Browse saveshots folder">📁 Folder</button>
+  </div>
+
+  <p class="hint">Shortcut: Ctrl+Shift+S (Cmd+Shift+S on Mac) · Files saved to Downloads/saveshots</p>
+
+  <div class="section-title">
+    <span>History</span>
+    <button id="clearBtn" class="link-btn">Clear all</button>
+  </div>
+
+  <ul id="historyList" class="history-list">
+    <li class="empty">No screenshots yet.</li>
+  </ul>
+  </div>
+
+  <!-- Details / Rename modal -->
+  <div id="overlay" class="overlay hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <span id="modalTitle">Details</span>
+        <button id="modalClose" class="link-btn">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="detail-row">
+          <span class="detail-label">Site</span>
+          <span id="detailSite" class="detail-value"></span>
+        </div>
+        <div class="detail-row">
+          <span class="detail-label">Page title</span>
+          <span id="detailPageTitle" class="detail-value"></span>
+        </div>
+        <div class="detail-row">
+          <span class="detail-label">URL</span>
+          <span id="detailUrl" class="detail-value link"></span>
+        </div>
+        <div class="detail-row">
+          <span class="detail-label">Captured</span>
+          <span id="detailTime" class="detail-value"></span>
+        </div>
+        <div class="detail-row">
+          <span class="detail-label">File</span>
+          <span id="detailFile" class="detail-value mono"></span>
+        </div>
+
+        <div class="rename-row">
+          <label for="renameInput" class="detail-label">Rename file</label>
+          <div class="rename-input-group">
+            <input id="renameInput" type="text" placeholder="New file name (no extension)" />
+            <button id="renameBtn" class="small-btn">Rename</button>
+          </div>
+          <p id="renameStatus" class="rename-status"></p>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="visitBtn" class="footer-btn">🔗 Visit site</button>
+        <button id="openFileBtn" class="footer-btn">🖼️ Open file</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
