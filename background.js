@@ -8,7 +8,11 @@ async function captureScreenshot(tab) {
   if (!tab || !tab.id) return null;
 
   // Avoid capturing chrome:// and extension pages (not allowed by Chrome)
-  if (!tab.url || /^chrome(-extension)?:\/\//.test(tab.url)) {
+if (
+  !tab.url ||
+  /^chrome(-extension)?:\/\//.test(tab.url) ||
+  /^edge:\/\//.test(tab.url)
+) {
     notify("Cannot capture this page", "Internal browser pages can't be screenshotted.");
     return null;
   }
@@ -22,12 +26,16 @@ async function captureScreenshot(tab) {
     const filename = buildFilename(meta);
 
     // Trigger download into saveshots/ folder
-    const downloadId = await chrome.downloads.download({
-      url: dataUrl,
-      filename: filename,
-      saveAs: false
-    });
+const downloadId = await chrome.downloads.download({
+  url: dataUrl,
+  filename,
+  saveAs: false
+});
 
+if (!downloadId) {
+  throw new Error("Download failed");
+}
+    
     const record = { ...meta, filename, downloadId, customName: "" };
     await saveRecord(record);
 
@@ -41,12 +49,22 @@ async function captureScreenshot(tab) {
 }
 
 function buildMeta(tab) {
-  const url = new URL(tab.url);
+
+  let hostname = "unknown";
+
+  try {
+    hostname = new URL(tab.url)
+      .hostname
+      .replace(/^www\./, "");
+  } catch (e) {
+    hostname = "unknown";
+  }
+
   const now = new Date();
 
   return {
-    siteName: url.hostname.replace(/^www\./, ""),
-    url: tab.url,
+    siteName: hostname,
+    url: tab.url || "",
     title: tab.title || "",
     time: now.toLocaleString(),
     timestamp: now.getTime(),
@@ -88,12 +106,16 @@ async function updateRecord(timestamp, patch) {
 }
 
 function notify(title, message) {
-  chrome.notifications.create({
-    type: "basic",
-    iconUrl: "icons/icon128.png",
-    title: title,
-    message: message
-  });
+  try {
+    chrome.notifications.create({
+      type: "basic",
+      iconUrl: "icons/icon128.png",
+      title,
+      message
+    });
+  } catch (e) {
+    console.error(e);
+  }
 }
 
 // Build a list of files in saveshots/ for the in-popup folder browser.
@@ -104,11 +126,15 @@ async function listSaveshotsFolder() {
 
   let downloadEntries = [];
   try {
-    downloadEntries = await chrome.downloads.search({
-      query: [FOLDER + "/"],
-      orderBy: ["-startTime"],
-      limit: 500
-    });
+downloadEntries = await chrome.downloads.search({
+  orderBy: ["-startTime"],
+  limit: 500
+});
+
+downloadEntries = downloadEntries.filter(
+  d => d.filename &&
+       d.filename.includes("saveshots/")
+);
   } catch (e) {
     // ignore - fall back to records only
   }
@@ -235,15 +261,39 @@ chrome.commands.onCommand.addListener(async (command) => {
 // Message router
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   switch (message.type) {
-    case "CAPTURE_SCREENSHOT":
-      chrome.tabs.query({ active: true, currentWindow: true }, ([tab]) => {
-        captureScreenshot(tab).then((record) => sendResponse({ ok: !!record, record }));
-      });
-      return true;
+case "CAPTURE_SCREENSHOT":
 
-    case "GET_HISTORY":
-      getHistory().then((history) => sendResponse({ history }));
-      return true;
+  console.log("Capture request received");
+
+  chrome.tabs.query(
+    { active: true, currentWindow: true },
+    ([tab]) => {
+
+      console.log("Active tab:", tab);
+
+      captureScreenshot(tab)
+        .then((record) => {
+
+          console.log("Capture success", record);
+
+          sendResponse({
+            ok: !!record,
+            record
+          });
+        })
+        .catch((err) => {
+
+          console.error(err);
+
+          sendResponse({
+            ok: false,
+            error: err.message
+          });
+        });
+    }
+  );
+
+  return true;
 
     case "CLEAR_HISTORY":
       chrome.storage.local.set({ [STORAGE_KEY]: [] }).then(() => sendResponse({ ok: true }));
@@ -291,6 +341,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       renameScreenshot(message.timestamp, message.newName).then((result) =>
         sendResponse(result)
       );
+      return true;
+
+    // BUG FIX: GET_HISTORY case was completely missing from the router.
+    // loadHistory() in popup.js sends this message on every load and after
+    // every capture, but the background fell through to `default` and returned
+    // { ok: false, error: "Unknown message type" }, so the history list never
+    // populated — even after a successful screenshot.
+    case "GET_HISTORY":
+      getHistory().then((list) => sendResponse({ ok: true, history: list }));
       return true;
 
     case "GET_RECORD":

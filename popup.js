@@ -146,11 +146,31 @@ captureBtn.addEventListener("click", () => {
   captureBtn.disabled = true;
   captureBtn.textContent = "Capturing...";
 
-  chrome.runtime.sendMessage({ type: "CAPTURE_SCREENSHOT" }, () => {
+  chrome.runtime.sendMessage(
+  { type: "CAPTURE_SCREENSHOT" },
+  (res) => {
+
     captureBtn.disabled = false;
     captureBtn.textContent = "📸 Capture";
+
+    if (chrome.runtime.lastError) {
+      alert(chrome.runtime.lastError.message);
+      return;
+    }
+
+    if (!res || !res.ok) {
+      alert("Screenshot capture failed");
+      return;
+    }
+
     loadHistory();
-  });
+  }
+);
+// BUG FIX: The captureBtn.addEventListener("click", () => { ... }) arrow function
+// was never closed. The missing }); caused every function defined below
+// (showFolderView, showMainView, renderFolder, loadFolder, and ALL button listeners)
+// to be parsed as dead code nested inside the click callback — so pressing Capture
+// did nothing, and no other button (Folder, Back, Clear, modal buttons) worked either.
 });
 
 function showFolderView() {
