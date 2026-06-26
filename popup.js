@@ -1,48 +1,60 @@
 // popup.js
 
-const captureBtn = document.getElementById("captureBtn");
-const folderBtn = document.getElementById("folderBtn");
-const clearBtn = document.getElementById("clearBtn");
-const historyList = document.getElementById("historyList");
+const captureBtn      = document.getElementById("captureBtn");
+const folderBtn       = document.getElementById("folderBtn");
+const clearBtn        = document.getElementById("clearBtn");
+const historyList     = document.getElementById("historyList");
 
-const mainView = document.getElementById("mainView");
-const folderView = document.getElementById("folderView");
-const folderBack = document.getElementById("folderBack");
-const folderList = document.getElementById("folderList");
-const folderCount = document.getElementById("folderCount");
+const mainView        = document.getElementById("mainView");
+const folderView      = document.getElementById("folderView");
+const folderBack      = document.getElementById("folderBack");
+const folderList      = document.getElementById("folderList");
+const folderCount     = document.getElementById("folderCount");
 
-const overlay = document.getElementById("overlay");
-const modalClose = document.getElementById("modalClose");
-const detailSite = document.getElementById("detailSite");
+const overlay         = document.getElementById("overlay");
+const modalClose      = document.getElementById("modalClose");
+const detailSite      = document.getElementById("detailSite");
 const detailPageTitle = document.getElementById("detailPageTitle");
-const detailUrl = document.getElementById("detailUrl");
-const detailTime = document.getElementById("detailTime");
-const detailFile = document.getElementById("detailFile");
-const renameInput = document.getElementById("renameInput");
-const renameBtn = document.getElementById("renameBtn");
-const renameStatus = document.getElementById("renameStatus");
-const visitBtn = document.getElementById("visitBtn");
-const openFileBtn = document.getElementById("openFileBtn");
+const detailUrl       = document.getElementById("detailUrl");
+const detailTime      = document.getElementById("detailTime");
+const detailFile      = document.getElementById("detailFile");
+const renameInput     = document.getElementById("renameInput");
+const renameBtn       = document.getElementById("renameBtn");
+const renameStatus    = document.getElementById("renameStatus");
+const visitBtn        = document.getElementById("visitBtn");
+const openFileBtn     = document.getElementById("openFileBtn");
 
 let activeRecord = null;
 
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+// BUG FIX (timeAgo returns negative strings):
+// If a record's timestamp is in the future (clock skew, DST change, or a
+// system clock correction after capture), diff is negative. Math.floor of a
+// negative number produces values like -1, which rendered as "-1m ago".
+// Fix: clamp diff to 0 so the minimum display is "just now".
 function timeAgo(timestamp) {
-  const diff = Date.now() - timestamp;
+  const diff = Math.max(0, Date.now() - timestamp);
   const mins = Math.floor(diff / 60000);
-  if (mins < 1) return "just now";
+  if (mins < 1)  return "just now";
   if (mins < 60) return `${mins}m ago`;
   const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
+  if (hrs < 24)  return `${hrs}h ago`;
   const days = Math.floor(hrs / 24);
   return `${days}d ago`;
 }
 
 function displayName(item) {
   if (item.customName) return item.customName;
-  // fall back to filename without folder/extension
-  const base = item.filename.split("/").pop().replace(/\.[a-z0-9]+$/i, "");
-  return base;
+  // split on '/' (background always stores forward slashes after normalisation)
+  return item.filename.split("/").pop().replace(/\.[a-z0-9]+$/i, "");
 }
+
+// ---------------------------------------------------------------------------
+// History rendering
+// ---------------------------------------------------------------------------
 
 function renderHistory(history) {
   historyList.innerHTML = "";
@@ -67,7 +79,9 @@ function renderHistory(history) {
 
     const site = document.createElement("div");
     site.className = "site";
-    site.textContent = item.customName ? `${item.customName} — ${item.siteName}` : item.siteName;
+    site.textContent = item.customName
+      ? `${item.customName} — ${item.siteName}`
+      : item.siteName;
 
     const time = document.createElement("div");
     time.className = "time";
@@ -122,16 +136,20 @@ function loadHistory() {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Details modal
+// ---------------------------------------------------------------------------
+
 function openDetails(item) {
   activeRecord = item;
 
-  detailSite.textContent = item.siteName;
-  detailPageTitle.textContent = item.title || "(no title)";
-  detailUrl.textContent = item.url;
-  detailTime.textContent = item.time;
-  detailFile.textContent = item.filename;
+  detailSite.textContent       = item.siteName;
+  detailPageTitle.textContent  = item.title || "(no title)";
+  detailUrl.textContent        = item.url;
+  detailTime.textContent       = item.time;
+  detailFile.textContent       = item.filename;
 
-  renameInput.value = displayName(item);
+  renameInput.value       = displayName(item);
   renameStatus.textContent = "";
 
   overlay.classList.remove("hidden");
@@ -142,21 +160,33 @@ function closeDetails() {
   activeRecord = null;
 }
 
+// ---------------------------------------------------------------------------
+// Capture button
+//
+// BUG FIX (Capture button stuck after runtime.lastError):
+// Previously the runtime.lastError branch called alert() then returned early,
+// leaving captureBtn.disabled = true and its text as "Capturing..." forever.
+// The user had to close and reopen the popup to get a working button back.
+// Fix: reset the button state BEFORE the early return on every error path.
+// ---------------------------------------------------------------------------
+
+function resetCaptureBtn() {
+  captureBtn.disabled = false;
+  captureBtn.textContent = "📸 Capture";
+}
+
 captureBtn.addEventListener("click", () => {
   captureBtn.disabled = true;
   captureBtn.textContent = "Capturing...";
 
-  chrome.runtime.sendMessage(
-  { type: "CAPTURE_SCREENSHOT" },
-  (res) => {
-
-    captureBtn.disabled = false;
-    captureBtn.textContent = "📸 Capture";
-
+  chrome.runtime.sendMessage({ type: "CAPTURE_SCREENSHOT" }, (res) => {
     if (chrome.runtime.lastError) {
+      resetCaptureBtn();                          // ← was missing; btn stayed stuck
       alert(chrome.runtime.lastError.message);
       return;
     }
+
+    resetCaptureBtn();
 
     if (!res || !res.ok) {
       alert("Screenshot capture failed");
@@ -164,14 +194,12 @@ captureBtn.addEventListener("click", () => {
     }
 
     loadHistory();
-  }
-);
-// BUG FIX: The captureBtn.addEventListener("click", () => { ... }) arrow function
-// was never closed. The missing }); caused every function defined below
-// (showFolderView, showMainView, renderFolder, loadFolder, and ALL button listeners)
-// to be parsed as dead code nested inside the click callback — so pressing Capture
-// did nothing, and no other button (Folder, Back, Clear, modal buttons) worked either.
+  });
 });
+
+// ---------------------------------------------------------------------------
+// Folder view
+// ---------------------------------------------------------------------------
 
 function showFolderView() {
   mainView.classList.add("hidden");
@@ -186,7 +214,9 @@ function showMainView() {
 
 function renderFolder(files) {
   folderList.innerHTML = "";
-  folderCount.textContent = files.length ? `${files.length} file${files.length === 1 ? "" : "s"}` : "";
+  folderCount.textContent = files.length
+    ? `${files.length} file${files.length === 1 ? "" : "s"}`
+    : "";
 
   if (!files || files.length === 0) {
     folderList.innerHTML = '<li class="empty">Folder is empty.</li>';
@@ -227,7 +257,10 @@ function renderFolder(files) {
     }
 
     li.addEventListener("click", () => {
-      chrome.runtime.sendMessage({ type: "OPEN_FOLDER_ITEM", downloadId: file.downloadId });
+      chrome.runtime.sendMessage({
+        type: "OPEN_FOLDER_ITEM",
+        downloadId: file.downloadId
+      });
     });
 
     folderList.appendChild(li);
@@ -241,10 +274,15 @@ function loadFolder() {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Button wiring
+// ---------------------------------------------------------------------------
+
 folderBtn.addEventListener("click", showFolderView);
 folderBack.addEventListener("click", showMainView);
 
 clearBtn.addEventListener("click", () => {
+  if (!confirm("Delete all screenshots and their files from disk?")) return;
   chrome.runtime.sendMessage({ type: "CLEAR_HISTORY" }, () => {
     renderHistory([]);
   });
@@ -312,5 +350,9 @@ renameBtn.addEventListener("click", () => {
 renameInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter") renameBtn.click();
 });
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
 
 loadHistory();

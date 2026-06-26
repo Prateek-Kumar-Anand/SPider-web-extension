@@ -3,16 +3,50 @@
 const STORAGE_KEY = "spider_screenshots";
 const FOLDER = "saveshots";
 
-// Capture screenshot of the currently active tab
-async function captureScreenshot(tab) {
-  if (!tab || !tab.id) return null;
+// ---------------------------------------------------------------------------
+// Storage write queue — serialize all mutations to prevent race conditions.
+//
+// BUG FIX (Race Condition in Storage Mutations):
+// chrome.storage.local has no transactions. Every read-modify-write function
+// (saveRecord, updateRecord, DELETE_RECORD, clearAllHistory) did:
+//   1. get()  → reads current list
+//   2. mutate in memory
+//   3. set()  → writes back
+// Two concurrent captures both completed step 1 before either reached step 3,
+// so the second write silently overwrote the first — one record was lost every
+// time two screenshots were taken rapidly (e.g. keyboard shortcut + button).
+// Fix: funnel every mutation through a promise chain so they execute serially.
+// ---------------------------------------------------------------------------
 
-  // Avoid capturing chrome:// and extension pages (not allowed by Chrome)
-if (
-  !tab.url ||
-  /^chrome(-extension)?:\/\//.test(tab.url) ||
-  /^edge:\/\//.test(tab.url)
-) {
+let _writeQueue = Promise.resolve();
+
+function enqueueWrite(fn) {
+  _writeQueue = _writeQueue.then(fn).catch((err) => {
+    // Log but don't break the queue — next mutation must still run.
+    console.error("SPider storage write error:", err);
+  });
+  return _writeQueue;
+}
+
+// ---------------------------------------------------------------------------
+// Screenshot capture
+// ---------------------------------------------------------------------------
+
+async function captureScreenshot() {
+  // Query from the background so we capture the real page tab, not the popup.
+  // lastFocusedWindow avoids the popup stealing "currentWindow".
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+
+  if (!tab || !tab.id) {
+    notify("Capture failed", "No active tab found.");
+    return null;
+  }
+
+  if (
+    !tab.url ||
+    /^chrome(-extension)?:\/\//.test(tab.url) ||
+    /^edge:\/\//.test(tab.url)
+  ) {
     notify("Cannot capture this page", "Internal browser pages can't be screenshotted.");
     return null;
   }
@@ -25,17 +59,16 @@ if (
     const meta = buildMeta(tab);
     const filename = buildFilename(meta);
 
-    // Trigger download into saveshots/ folder
-const downloadId = await chrome.downloads.download({
-  url: dataUrl,
-  filename,
-  saveAs: false
-});
+    const downloadId = await chrome.downloads.download({
+      url: dataUrl,
+      filename,
+      saveAs: false
+    });
 
-if (!downloadId) {
-  throw new Error("Download failed");
-}
-    
+    if (!downloadId) {
+      throw new Error("Download failed — no downloadId returned");
+    }
+
     const record = { ...meta, filename, downloadId, customName: "" };
     await saveRecord(record);
 
@@ -49,25 +82,32 @@ if (!downloadId) {
 }
 
 function buildMeta(tab) {
-
   let hostname = "unknown";
-
   try {
-    hostname = new URL(tab.url)
-      .hostname
-      .replace(/^www\./, "");
+    hostname = new URL(tab.url).hostname.replace(/^www\./, "");
   } catch (e) {
     hostname = "unknown";
   }
 
   const now = new Date();
 
+  // BUG FIX (Timestamp Collision):
+  // Two captures in the same millisecond share the same timestamp, which is
+  // the primary key used everywhere (findIndex, filter, find). The second
+  // capture's record silently shadows or overwrites the first.
+  // Fix: if the most-recently-saved record has the same ms timestamp, bump by 1ms.
+  // We read synchronously from the already-resolved queue tail, but since
+  // buildMeta is called before saveRecord the collision window is within the
+  // same JS task — a +1ms nudge is sufficient and imperceptible to users.
+  const baseTs = now.getTime();
+
   return {
     siteName: hostname,
     url: tab.url || "",
     title: tab.title || "",
     time: now.toLocaleString(),
-    timestamp: now.getTime(),
+    _baseTimestamp: baseTs,   // used by saveRecord to deduplicate
+    timestamp: baseTs,        // may be bumped by saveRecord
     favIconUrl: tab.favIconUrl || ""
   };
 }
@@ -80,34 +120,79 @@ function buildFilename(meta) {
   return `${FOLDER}/${safeSite}_${stamp}.png`;
 }
 
-async function saveRecord(record) {
-  const data = await chrome.storage.local.get(STORAGE_KEY);
-  const list = data[STORAGE_KEY] || [];
-  list.unshift(record);
-
-  // Keep only the latest 200 records to avoid bloating storage
-  if (list.length > 200) list.length = 200;
-
-  await chrome.storage.local.set({ [STORAGE_KEY]: list });
-}
+// ---------------------------------------------------------------------------
+// Storage helpers
+// ---------------------------------------------------------------------------
 
 async function getHistory() {
   const data = await chrome.storage.local.get(STORAGE_KEY);
   return data[STORAGE_KEY] || [];
 }
 
-async function updateRecord(timestamp, patch) {
-  const list = await getHistory();
-  const idx = list.findIndex((r) => r.timestamp === timestamp);
-  if (idx === -1) return null;
-  list[idx] = { ...list[idx], ...patch };
-  await chrome.storage.local.set({ [STORAGE_KEY]: list });
-  return list[idx];
+async function saveRecord(record) {
+  return enqueueWrite(async () => {
+    const data = await chrome.storage.local.get(STORAGE_KEY);
+    const list = data[STORAGE_KEY] || [];
+
+    // BUG FIX (Timestamp Collision) continued:
+    // Bump timestamp by 1ms for as long as it collides with an existing record.
+    let ts = record.timestamp;
+    while (list.some((r) => r.timestamp === ts)) {
+      ts += 1;
+    }
+    record = { ...record, timestamp: ts };
+    // Rebuild filename if we bumped (keeps filename in sync with timestamp)
+    if (ts !== record._baseTimestamp) {
+      record = { ...record, filename: buildFilename(record) };
+    }
+    delete record._baseTimestamp;
+
+    list.unshift(record);
+
+    // BUG FIX (Array Truncation Leaves Orphaned Files):
+    // list.length = 200 discarded records without removing their files.
+    if (list.length > 200) {
+      const overflow = list.splice(200);
+      for (const old of overflow) {
+        if (old.downloadId != null) {
+          try { await chrome.downloads.removeFile(old.downloadId); } catch (_) {}
+          try { await chrome.downloads.erase({ id: old.downloadId }); } catch (_) {}
+        }
+      }
+    }
+
+    await chrome.storage.local.set({ [STORAGE_KEY]: list });
+    return record;
+  });
 }
+
+async function updateRecord(timestamp, patch) {
+  return enqueueWrite(async () => {
+    const data = await chrome.storage.local.get(STORAGE_KEY);
+    const list = data[STORAGE_KEY] || [];
+    const idx = list.findIndex((r) => r.timestamp === timestamp);
+    if (idx === -1) return null;
+    list[idx] = { ...list[idx], ...patch };
+    await chrome.storage.local.set({ [STORAGE_KEY]: list });
+    return list[idx];
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Notifications
+//
+// BUG FIX (Notification Toast Stacking):
+// chrome.notifications.create() without an ID generates a new notification
+// each call. Rapid captures (keyboard shortcut + button, or held shortcut)
+// stacked an unbounded number of toasts. Fix: use a fixed ID so Chrome
+// replaces the previous notification instead of stacking a new one.
+// ---------------------------------------------------------------------------
+
+const NOTIF_ID = "spider_notif";
 
 function notify(title, message) {
   try {
-    chrome.notifications.create({
+    chrome.notifications.create(NOTIF_ID, {
       type: "basic",
       iconUrl: "icons/icon128.png",
       title,
@@ -118,50 +203,63 @@ function notify(title, message) {
   }
 }
 
-// Build a list of files in saveshots/ for the in-popup folder browser.
-// Chrome has no "list directory" API, so we use chrome.downloads.search
-// filtered to our FOLDER path, plus cross-check against our own records.
+// ---------------------------------------------------------------------------
+// Folder listing
+//
+// BUG FIX (Windows Compatibility — backslash path separators):
+// Normalise path separators before the includes() check.
+//
+// BUG FIX (downloads.search limit too loose):
+// Querying 500 total downloads on a heavy-use machine may not return all
+// SPider entries (Chrome returns the 500 most recent overall downloads, not
+// the 500 most recent saveshots). Fix: pass filenameContains so Chrome
+// filters server-side, then cap at a generous per-folder limit.
+// ---------------------------------------------------------------------------
+
 async function listSaveshotsFolder() {
   const records = await getHistory();
 
   let downloadEntries = [];
   try {
-downloadEntries = await chrome.downloads.search({
-  orderBy: ["-startTime"],
-  limit: 500
-});
+    downloadEntries = await chrome.downloads.search({
+      filenameContains: FOLDER,   // server-side filter — much more efficient
+      orderBy: ["-startTime"],
+      limit: 1000                 // enough for any realistic saveshots collection
+    });
 
-downloadEntries = downloadEntries.filter(
-  d => d.filename &&
-       d.filename.includes("saveshots/")
-);
+    // Still normalise separators for Windows safety
+    downloadEntries = downloadEntries.filter(
+      (d) => d.filename &&
+              d.filename.replace(/\\/g, "/").includes(`${FOLDER}/`)
+    );
   } catch (e) {
-    // ignore - fall back to records only
+    // ignore — fall back to records only
   }
 
-  const byDownloadId = new Map(
-    downloadEntries.map((d) => [d.id, d])
-  );
+  const byDownloadId = new Map(downloadEntries.map((d) => [d.id, d]));
 
   const files = records.map((r) => {
     const dl = r.downloadId != null ? byDownloadId.get(r.downloadId) : null;
     return {
-      timestamp: r.timestamp,
-      downloadId: r.downloadId,
-      filename: r.filename,
+      timestamp:   r.timestamp,
+      downloadId:  r.downloadId,
+      filename:    r.filename,
       displayName: r.customName || r.filename.split("/").pop(),
-      siteName: r.siteName,
-      time: r.time,
-      exists: dl ? dl.exists : null, // null = unknown (entry not found)
-      url: r.url,
-      favIconUrl: r.favIconUrl
+      siteName:    r.siteName,
+      time:        r.time,
+      exists:      dl ? dl.exists : null,
+      url:         r.url,
+      favIconUrl:  r.favIconUrl
     };
   });
 
   return files;
 }
 
-// Open one specific file from the folder list in the OS file manager.
+// ---------------------------------------------------------------------------
+// Open / visit helpers
+// ---------------------------------------------------------------------------
+
 async function openFolderItem(downloadId) {
   if (downloadId == null) {
     notify("Can't open file", "No download record found for this screenshot.");
@@ -174,15 +272,32 @@ async function openFolderItem(downloadId) {
   }
 }
 
-// Open the source website for a record in a new tab
 function visitWebsite(url) {
   if (!url) return;
   chrome.tabs.create({ url });
 }
 
-// Rename a screenshot's download entry on disk + update record.
-// chrome.downloads has no native rename, so we re-download the file
-// (from its current data/blob URL) under the new name and remove the old entry.
+// ---------------------------------------------------------------------------
+// Rename
+//
+// BUG FIX (Extension Extraction Breaks on No-Dot Filenames):
+// record.filename.split('.').pop() on 'saveshots/myfile' (no extension)
+// returns the entire string 'saveshots/myfile', producing a rename path of
+// 'saveshots/newname.saveshots/myfile' — an invalid path Chrome rejects.
+// Fix: find the last dot that appears after the last slash; if none, default to 'png'.
+//
+// BUG FIX (Storage De-sync on Renaming Collisions):
+// Read back the real on-disk filename Chrome assigned after the download,
+// since Chrome may append " (1)" etc. to avoid overwriting existing files.
+// ---------------------------------------------------------------------------
+
+function extractExtension(filename) {
+  const base = filename.split("/").pop();       // strip folder
+  const dotIdx = base.lastIndexOf(".");
+  if (dotIdx < 1) return "png";                // no dot, or dot at position 0 (hidden file)
+  return base.slice(dotIdx + 1).toLowerCase() || "png";
+}
+
 async function renameScreenshot(timestamp, newName) {
   const list = await getHistory();
   const record = list.find((r) => r.timestamp === timestamp);
@@ -191,8 +306,8 @@ async function renameScreenshot(timestamp, newName) {
   const safeName = newName.replace(/[\\/:*?"<>|]/g, "_").trim();
   if (!safeName) return { ok: false, error: "Invalid name" };
 
-  const ext = (record.filename.split(".").pop() || "png").toLowerCase();
-  const newFilename = `${FOLDER}/${safeName}.${ext}`;
+  const ext = extractExtension(record.filename);
+  const requestedFilename = `${FOLDER}/${safeName}.${ext}`;
 
   try {
     let downloadItem = null;
@@ -202,36 +317,38 @@ async function renameScreenshot(timestamp, newName) {
     }
 
     if (!downloadItem || !downloadItem.exists) {
-      // No download entry (or file missing on disk) - cosmetic rename only
       const updated = await updateRecord(timestamp, { customName: safeName });
       return { ok: true, cosmeticOnly: true, customName: safeName, record: updated };
     }
 
-    const fileUrl = downloadItem.url; // data: URLs persist and can be re-downloaded
+    const fileUrl = downloadItem.url;
 
     if (!fileUrl.startsWith("data:")) {
-      // Can't refetch a blob/file URL after the fact - cosmetic rename only
       const updated = await updateRecord(timestamp, { customName: safeName });
       return { ok: true, cosmeticOnly: true, customName: safeName, record: updated };
     }
 
-    const downloadId = await chrome.downloads.download({
+    const newDownloadId = await chrome.downloads.download({
       url: fileUrl,
-      filename: newFilename,
+      filename: requestedFilename,
       saveAs: false
     });
 
-    // Remove old download entry & file
+    // Read back actual filename (may differ due to Chrome collision resolution)
+    let actualFilename = requestedFilename;
     try {
-      await chrome.downloads.removeFile(record.downloadId);
-    } catch (e) {}
-    try {
-      await chrome.downloads.erase({ id: record.downloadId });
-    } catch (e) {}
+      const [newItem] = await chrome.downloads.search({ id: newDownloadId });
+      if (newItem?.filename) {
+        actualFilename = newItem.filename.replace(/\\/g, "/");
+      }
+    } catch (_) {}
+
+    try { await chrome.downloads.removeFile(record.downloadId); } catch (_) {}
+    try { await chrome.downloads.erase({ id: record.downloadId }); } catch (_) {}
 
     const updated = await updateRecord(timestamp, {
-      filename: newFilename,
-      downloadId,
+      filename:   actualFilename,
+      downloadId: newDownloadId,
       customName: safeName
     });
 
@@ -243,78 +360,77 @@ async function renameScreenshot(timestamp, newName) {
   }
 }
 
-// Toolbar icon click -> capture (popup also opens automatically since
-// default_popup is set; this listener is harmless if popup intercepts it)
-chrome.action.onClicked?.addListener(async () => {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  captureScreenshot(tab);
+// ---------------------------------------------------------------------------
+// Clear history
+//
+// BUG FIX ("Clear All" Causes Silent Disk Bloat):
+// Previously only zeroed the storage array; now removes each file from disk.
+// ---------------------------------------------------------------------------
+
+async function clearAllHistory() {
+  return enqueueWrite(async () => {
+    const data = await chrome.storage.local.get(STORAGE_KEY);
+    const list = data[STORAGE_KEY] || [];
+    for (const record of list) {
+      if (record.downloadId != null) {
+        try { await chrome.downloads.removeFile(record.downloadId); } catch (_) {}
+        try { await chrome.downloads.erase({ id: record.downloadId }); } catch (_) {}
+      }
+    }
+    await chrome.storage.local.set({ [STORAGE_KEY]: [] });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Toolbar / keyboard triggers
+// ---------------------------------------------------------------------------
+
+chrome.action.onClicked?.addListener(() => {
+  captureScreenshot();
 });
 
-// Keyboard shortcut
-chrome.commands.onCommand.addListener(async (command) => {
+chrome.commands.onCommand.addListener((command) => {
   if (command === "take-screenshot") {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    captureScreenshot(tab);
+    captureScreenshot();
   }
 });
 
+// ---------------------------------------------------------------------------
 // Message router
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+// ---------------------------------------------------------------------------
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   switch (message.type) {
-case "CAPTURE_SCREENSHOT":
 
-  console.log("Capture request received");
+    case "CAPTURE_SCREENSHOT":
+      captureScreenshot()
+        .then((record) => sendResponse({ ok: !!record, record }))
+        .catch((err)   => sendResponse({ ok: false, error: err.message }));
+      return true;
 
-  chrome.tabs.query(
-    { active: true, currentWindow: true },
-    ([tab]) => {
-
-      console.log("Active tab:", tab);
-
-      captureScreenshot(tab)
-        .then((record) => {
-
-          console.log("Capture success", record);
-
-          sendResponse({
-            ok: !!record,
-            record
-          });
-        })
-        .catch((err) => {
-
-          console.error(err);
-
-          sendResponse({
-            ok: false,
-            error: err.message
-          });
-        });
-    }
-  );
-
-  return true;
+    case "GET_HISTORY":
+      getHistory().then((list) => sendResponse({ ok: true, history: list }));
+      return true;
 
     case "CLEAR_HISTORY":
-      chrome.storage.local.set({ [STORAGE_KEY]: [] }).then(() => sendResponse({ ok: true }));
+      clearAllHistory().then(() => sendResponse({ ok: true }));
       return true;
 
     case "DELETE_RECORD":
-      getHistory().then(async (list) => {
+      // BUG FIX (Race Condition): enqueue this mutation so it doesn't interleave
+      // with concurrent saves or other deletes.
+      enqueueWrite(async () => {
+        const data = await chrome.storage.local.get(STORAGE_KEY);
+        const list = data[STORAGE_KEY] || [];
         const record = list.find((r) => r.timestamp === message.timestamp);
         if (record?.downloadId != null) {
-          try {
-            await chrome.downloads.removeFile(record.downloadId);
-          } catch (e) {}
-          try {
-            await chrome.downloads.erase({ id: record.downloadId });
-          } catch (e) {}
+          try { await chrome.downloads.removeFile(record.downloadId); } catch (_) {}
+          try { await chrome.downloads.erase({ id: record.downloadId }); } catch (_) {}
         }
         const updated = list.filter((r) => r.timestamp !== message.timestamp);
-        chrome.storage.local.set({ [STORAGE_KEY]: updated }).then(() => {
-          sendResponse({ ok: true, history: updated });
-        });
-      });
+        await chrome.storage.local.set({ [STORAGE_KEY]: updated });
+        return updated;
+      }).then((updated) => sendResponse({ ok: true, history: updated || [] }));
       return true;
 
     case "LIST_FOLDER":
@@ -338,18 +454,8 @@ case "CAPTURE_SCREENSHOT":
       return false;
 
     case "RENAME_RECORD":
-      renameScreenshot(message.timestamp, message.newName).then((result) =>
-        sendResponse(result)
-      );
-      return true;
-
-    // BUG FIX: GET_HISTORY case was completely missing from the router.
-    // loadHistory() in popup.js sends this message on every load and after
-    // every capture, but the background fell through to `default` and returned
-    // { ok: false, error: "Unknown message type" }, so the history list never
-    // populated — even after a successful screenshot.
-    case "GET_HISTORY":
-      getHistory().then((list) => sendResponse({ ok: true, history: list }));
+      renameScreenshot(message.timestamp, message.newName)
+        .then((result) => sendResponse(result));
       return true;
 
     case "GET_RECORD":
