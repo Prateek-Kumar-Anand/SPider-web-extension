@@ -57,11 +57,11 @@ async function captureScreenshot() {
     });
 
     const meta = buildMeta(tab);
-    const filename = buildFilename(meta);
+    const requestedFilename = buildFilename(meta);
 
     const downloadId = await chrome.downloads.download({
       url: dataUrl,
-      filename,
+      filename: requestedFilename,
       saveAs: false
     });
 
@@ -69,11 +69,40 @@ async function captureScreenshot() {
       throw new Error("Download failed — no downloadId returned");
     }
 
+    // BUG FIX (Filename Desync on Same-Millisecond Concurrent Captures):
+    // Two captures landing in the same millisecond both request the SAME
+    // filename. Chrome resolves that collision itself by appending " (1)"
+    // etc. to whichever one loses the race — independently of our own
+    // timestamp-bump logic in saveRecord(). We used to trust
+    // `requestedFilename` as-is, so the record for the renamed file pointed
+    // at a filename that didn't exist on disk (rename/open would then fail).
+    // Fix: read back the filename Chrome actually assigned, the same way
+    // renameScreenshot() already does, and store that instead.
+    let filename = requestedFilename;
+    try {
+      const [item] = await chrome.downloads.search({ id: downloadId });
+      if (item?.filename) {
+        const normalised = item.filename.replace(/\\/g, "/");
+        const idx = normalised.indexOf(`${FOLDER}/`);
+        filename = idx !== -1 ? normalised.slice(idx) : normalised;
+      }
+    } catch (_) {
+      // fall back to requestedFilename if the lookup fails
+    }
+
     const record = { ...meta, filename, downloadId, customName: "" };
-    await saveRecord(record);
+    // BUG FIX (Stale Timestamp Returned to Caller):
+    // saveRecord() may bump record.timestamp to dedupe against an existing
+    // entry (see collision handling below), but this call was discarding
+    // that return value and sending the ORIGINAL (pre-bump) record back to
+    // whoever called CAPTURE_SCREENSHOT. That record's timestamp then didn't
+    // match the one actually stored, so any caller acting on it immediately
+    // (open/rename/delete) would look up a timestamp that doesn't exist.
+    // Fix: use the saved record (post-bump) as the source of truth.
+    const saved = await saveRecord(record);
 
     notify("Screenshot saved", `${meta.siteName} — ${meta.time}`);
-    return record;
+    return saved;
   } catch (err) {
     console.error("SPider capture error:", err);
     notify("Capture failed", err.message || "Unknown error");
@@ -135,16 +164,17 @@ async function saveRecord(record) {
     const list = data[STORAGE_KEY] || [];
 
     // BUG FIX (Timestamp Collision) continued:
-    // Bump timestamp by 1ms for as long as it collides with an existing record.
+    // Bump timestamp by 1ms for as long as it collides with an existing
+    // record's timestamp (it's used as the primary key everywhere).
+    // NOTE: this must NOT rebuild record.filename from the bumped timestamp
+    // anymore — record.filename now reflects whatever Chrome actually named
+    // the file on disk (resolved in captureScreenshot via downloads.search),
+    // which has nothing to do with our own timestamp bump.
     let ts = record.timestamp;
     while (list.some((r) => r.timestamp === ts)) {
       ts += 1;
     }
     record = { ...record, timestamp: ts };
-    // Rebuild filename if we bumped (keeps filename in sync with timestamp)
-    if (ts !== record._baseTimestamp) {
-      record = { ...record, filename: buildFilename(record) };
-    }
     delete record._baseTimestamp;
 
     list.unshift(record);
